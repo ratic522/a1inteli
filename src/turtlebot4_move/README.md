@@ -1,0 +1,63 @@
+# turtlebot4_move
+
+`rc_car_perception`의 YOLO와 depth 계산을 재사용하여 TurtleBot 4가 RC카를
+화면 중앙에 두고 일정 거리까지 따라가게 하는 ROS 2 노드입니다.
+
+## 안전 기본값
+
+- 시작 시 `enable_motion=false`이므로 속도 0만 발행합니다.
+- 최초 활성화 후에도 `enable_linear_motion=false`라 회전만 허용합니다.
+- RC카 또는 LiDAR scan이 오래되면 즉시 정지합니다.
+- 영상 촬영 시점과 현재 odometry yaw 차이로 영상 지연을 보정합니다.
+- RC카가 크게 치우치면 전진하지 않고 제자리 회전합니다.
+- 전방 장애물이 0.45 m 이내이면 전진하지 않습니다.
+- RC카와의 목표 거리는 기본 0.80 m입니다.
+- 초기 최대 회전 속도는 0.25 rad/s입니다.
+
+기존 `rc_car_perception` 노드를 동시에 실행하지 마세요. 이 노드가 같은
+검출 클래스를 직접 재사용하여 YOLO 추론과 주행 제어를 함께 수행합니다.
+
+## 빌드
+
+```bash
+cd <rokey_ws>
+source /opt/ros/humble/setup.bash
+source <turtlebot4_ws>/install/setup.bash
+colcon build --symlink-install --packages-select \
+  rc_car_perception turtlebot4_move
+source install/setup.bash
+```
+
+## 실행 및 활성화
+
+먼저 로봇을 도크에서 분리하고 주변을 비운 뒤 실행합니다.
+
+```bash
+ros2 launch turtlebot4_move rc_car_follower.launch.py
+```
+
+결과 영상을 확인합니다.
+
+```bash
+ros2 run rqt_image_view rqt_image_view \
+  /robot1/yolo/compare/coordinate_scale/image_raw
+```
+
+검출, 거리, LiDAR가 모두 정상인 것을 확인한 다음 회전만 활성화합니다.
+
+```bash
+ros2 param set /rc_car_follower enable_motion true
+```
+
+RC카가 영상 오른쪽에 있을 때 우회전하고 왼쪽에 있을 때 좌회전하는지
+확인합니다. 회전 방향이 올바르고 주변이 비어 있을 때만 전진을 허용합니다.
+
+```bash
+ros2 param set /rc_car_follower enable_linear_motion true
+```
+
+즉시 정지하려면 다음 명령을 사용합니다.
+
+```bash
+ros2 param set /rc_car_follower enable_motion false
+```
