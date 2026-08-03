@@ -16,6 +16,7 @@ setup(
         ("share/" + package_name, ["package.xml", "README.md"]),
         ("share/" + package_name + "/launch", glob("launch/*.launch.py")),
         ("share/" + package_name + "/models", glob("models/*.pt")),
+        ("share/" + package_name + "/config", glob("config/*")),
     ],
     install_requires=["setuptools"],
     zip_safe=False,
@@ -27,6 +28,12 @@ setup(
         "console_scripts": [
             "coordinate_scale_detector = "
             "rc_car_perception.coordinate_scale_detector:main",
+            "homography_calibrator = "
+            "rc_car_perception.homography_calibrator:main",
+            "fixed_camera_homography_detector = "
+            "rc_car_perception.fixed_camera_detector:main",
+            "fixed_webcam_publisher = "
+            "rc_car_perception.webcam_publisher:main",
         ],
     },
 )

@@ -1,0 +1,9 @@
+# Copy this file and replace the example coordinates with RViz map coordinates.
+# Click the matching floor/wall contact pixels in exactly this order.
+label,map_x,map_y
+upper_left_floor_corner,0.0,4.0
+upper_center_floor_corner,2.5,4.0
+upper_right_floor_corner,5.0,4.0
+lower_right_floor_corner,5.0,0.0
+lower_center_floor_corner,2.5,0.0
+lower_left_floor_corner,0.0,0.0
