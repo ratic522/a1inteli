@@ -140,3 +140,67 @@ RViz에서 MarkerArray display를 추가해 `/external_camera/detection_markers`
 위해 RC카 좌표를 Nav2 goal로 직접 전송하지 않습니다.
 
 카메라 위치, 각도, 초점, 해상도, crop 중 하나라도 바뀌면 다시 보정해야 합니다.
+
+## RC카 앞 Nav2 정지 목표
+
+`rc_car_nav_goal` 노드는 고정 웹캠의 RC카 `map` 좌표와 TF의
+`map -> base_link`를 이용해 RC카에서 기본 0.8m 떨어진 정지점을 계산합니다.
+목표 자세는 TurtleBot의 전방 카메라가 RC카를 바라보도록 설정됩니다.
+
+기본 안전 조건:
+
+- RC카 위치 5프레임의 중앙값 사용
+- 샘플 분산이 15cm 이내일 때만 유효
+- 70% 이상 검출만 map point로 발행
+- 검출이 1초 이상 끊기면 Marker와 목표 제거
+- 자동 재계획 비활성화
+- 서비스 호출 한 번에 Nav2 Goal 한 번만 전송
+
+통합 launch는 웹캠, YOLO/호모그래피 및 정지 목표 노드를 함께 실행합니다.
+Nav2는 별도 터미널에서 먼저 실행해야 합니다.
+
+```bash
+ros2 launch turtlebot4_map_navigation map_navigation.launch.py
+```
+
+```bash
+ros2 launch rc_car_perception webcam_homography.launch.py
+```
+
+통합 launch는 `/external_camera/homography/image_raw` 검출 화면도 기본으로
+엽니다. GUI가 필요 없는 경우에만 다음처럼 비활성화합니다.
+
+```bash
+ros2 launch rc_car_perception webcam_homography.launch.py \
+  show_detection:=false
+```
+
+RViz에 `MarkerArray` display를 추가하고 다음 토픽을 선택합니다.
+
+```text
+/external_camera/standoff_markers
+```
+
+Marker 색상:
+
+- 파란 구: TurtleBot 현재 위치
+- 빨간 구: RC카 위치
+- 초록 화살표: 0.8m 정지 위치와 최종 방향
+- 노란 선: TurtleBot → 정지점 → RC카
+
+Marker 위치와 방향을 확인한 후에만 다음 서비스로 Goal을 한 번 전송합니다.
+
+```bash
+ros2 service call /robot1/send_rc_car_goal std_srvs/srv/Trigger "{}"
+```
+
+RC카가 정지해 있고 주변이 넓은 상태에서 처음 시험합니다. 자동 재계획은 초기
+검증 후에만 활성화합니다.
+
+```bash
+ros2 param set /robot1/rc_car_nav_goal automatic_replanning true
+```
+
+자동 모드에서도 새 정지점이 이전보다 25cm 이상 변하고 마지막 전송 후 1.5초가
+지났으며 기존 Goal이 종료된 경우에만 다음 Goal을 보냅니다. 근접 도착 이후의
+정밀 추적은 TurtleBot OAK-D depth 기반 추종 노드가 맡도록 별도로 전환합니다.

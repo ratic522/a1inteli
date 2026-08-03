@@ -43,6 +43,7 @@ class FixedCameraHomographyDetector(Node):
         self.declare_parameter("image_topic", "/external_camera/image_raw")
         self.declare_parameter("compressed_input", False)
         self.declare_parameter("confidence", 0.70)
+        self.declare_parameter("point_confidence", 0.70)
         self.declare_parameter("image_size", 640)
         self.declare_parameter("device", "")
         self.declare_parameter("map_frame", "map")
@@ -66,6 +67,7 @@ class FixedCameraHomographyDetector(Node):
         self.image_topic = self._string_parameter("image_topic")
         self.compressed_input = self._bool_parameter("compressed_input")
         self.confidence = self._double_parameter("confidence")
+        self.point_confidence = self._double_parameter("point_confidence")
         self.image_size = self._integer_parameter("image_size")
         self.device = self._string_parameter("device")
         self.map_frame = self._string_parameter("map_frame")
@@ -226,7 +228,10 @@ class FixedCameraHomographyDetector(Node):
                 )
 
         rc_cars = [
-            item for item in detections if item[0] in self.rc_car_class_ids
+            item
+            for item in detections
+            if item[0] in self.rc_car_class_ids
+            and item[2] >= self.point_confidence
         ]
         if rc_cars:
             best = max(rc_cars, key=lambda item: item[2])

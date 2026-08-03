@@ -34,6 +34,7 @@ setup(
             "rc_car_perception.fixed_camera_detector:main",
             "fixed_webcam_publisher = "
             "rc_car_perception.webcam_publisher:main",
+            "rc_car_nav_goal = rc_car_perception.rc_car_nav_goal:main",
         ],
     },
 )
