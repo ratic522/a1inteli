@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage, Image
@@ -85,8 +87,10 @@ class V2Yolo11CarDepth(Node):
         self.latest_depth_m: np.ndarray | None = None
         self.latest_depth_stamp = 0.0
         self.latest_depth_received_at = 0.0
+        self._depth_lock = threading.Lock()
         self.frame_count = 0
         self.smoothed_fps = 0.0
+        self.last_frame_started_at = 0.0
         self.last_warning_time = 0.0
 
         model_path = default_model_path or DEFAULT_MODEL_PATH
@@ -170,6 +174,11 @@ class V2Yolo11CarDepth(Node):
             reliability=ReliabilityPolicy.BEST_EFFORT,
             durability=DurabilityPolicy.VOLATILE,
         )
+        # YOLO inference is much slower than copying one depth frame. Separate
+        # callback groups let a MultiThreadedExecutor keep depth current while
+        # RGB inference is running.
+        self.depth_callback_group = MutuallyExclusiveCallbackGroup()
+        self.rgb_callback_group = MutuallyExclusiveCallbackGroup()
         self.depth_subscription = self.create_subscription(
             (
                 CompressedImage
@@ -179,17 +188,23 @@ class V2Yolo11CarDepth(Node):
             self.depth_topic,
             self.depth_callback,
             sensor_qos,
+            callback_group=self.depth_callback_group,
         )
         self.rgb_subscription = self.create_subscription(
-            config["rgb_message_type"],
+            (
+                CompressedImage
+                if self.rgb_topic.endswith("/compressed")
+                else config["rgb_message_type"]
+            ),
             self.rgb_topic,
             self.rgb_callback,
             sensor_qos,
+            callback_group=self.rgb_callback_group,
         )
         self.image_publisher = self.create_publisher(
             Image,
             self.image_output_topic,
-            10,
+            sensor_qos,
         )
         self.distance_publisher = self.create_publisher(
             Float32,
@@ -246,9 +261,7 @@ class V2Yolo11CarDepth(Node):
                     f"{depth_mm.shape}, {depth_mm.dtype}; expected 2-D uint16."
                 )
                 return
-            self.latest_depth_m = depth_mm.astype(np.float32) / 1000.0
-            self.latest_depth_stamp = stamp_to_seconds(message)
-            self.latest_depth_received_at = time.monotonic()
+            self._store_depth(depth_mm, message)
             return
 
         # Optional compressedDepth path when depth_topic is overridden.
@@ -279,9 +292,19 @@ class V2Yolo11CarDepth(Node):
             )
             return
 
-        self.latest_depth_m = depth_mm.astype(np.float32) / 1000.0
-        self.latest_depth_stamp = stamp_to_seconds(message)
-        self.latest_depth_received_at = time.monotonic()
+        self._store_depth(depth_mm, message)
+
+    def _store_depth(
+        self, depth_mm: np.ndarray, message: CompressedImage | Image
+    ) -> None:
+        """Atomically replace the depth image and its timing metadata."""
+        depth_m = depth_mm.astype(np.float32) / 1000.0
+        stamp = stamp_to_seconds(message)
+        received_at = time.monotonic()
+        with self._depth_lock:
+            self.latest_depth_m = depth_m
+            self.latest_depth_stamp = stamp
+            self.latest_depth_received_at = received_at
 
     def _predict(self, frame: np.ndarray) -> Any:
         options: dict[str, Any] = {
@@ -419,13 +442,24 @@ class V2Yolo11CarDepth(Node):
 
     def rgb_callback(self, message: CompressedImage | Image) -> None:
         started = time.perf_counter()
+        frame_interval = (
+            started - self.last_frame_started_at
+            if self.last_frame_started_at > 0.0
+            else 0.0
+        )
+        self.last_frame_started_at = started
         try:
             frame = self._decode_rgb(message)
         except Exception as error:
             self._warn_throttled(f"RGB conversion failed: {error}")
             return
 
-        if self.latest_depth_m is None:
+        with self._depth_lock:
+            depth_for_measurement = self.latest_depth_m
+            depth_stamp = self.latest_depth_stamp
+            depth_received_at = self.latest_depth_received_at
+
+        if depth_for_measurement is None:
             self._warn_throttled("Waiting for the first depth image...")
             self._publish_status_image(frame, message, "WAITING FOR DEPTH")
             self._publish_nearest_distance(None)
@@ -433,17 +467,17 @@ class V2Yolo11CarDepth(Node):
 
         frame, depth_for_measurement = self._align_rgb_and_depth(
             frame,
-            self.latest_depth_m,
+            depth_for_measurement,
         )
 
         # The OAK-D RGB/depth header timestamps can have a constant multi-second
         # offset even while both streams arrive live. Use local receive age for
         # freshness and keep the header difference only as a diagnostic value.
-        depth_age = time.monotonic() - self.latest_depth_received_at
+        depth_age = time.monotonic() - depth_received_at
         rgb_stamp = stamp_to_seconds(message)
         header_delta = (
-            abs(rgb_stamp - self.latest_depth_stamp)
-            if rgb_stamp > 0.0 and self.latest_depth_stamp > 0.0
+            abs(rgb_stamp - depth_stamp)
+            if rgb_stamp > 0.0 and depth_stamp > 0.0
             else 0.0
         )
         depth_is_fresh = depth_age <= self.maximum_depth_age_sec
@@ -492,7 +526,7 @@ class V2Yolo11CarDepth(Node):
         self._publish_nearest_distance(nearest_distance)
 
         elapsed = time.perf_counter() - started
-        instant_fps = 1.0 / elapsed if elapsed > 0.0 else 0.0
+        instant_fps = 1.0 / frame_interval if frame_interval > 0.0 else 0.0
         self.smoothed_fps = (
             instant_fps
             if self.smoothed_fps == 0.0
@@ -505,7 +539,8 @@ class V2Yolo11CarDepth(Node):
         )
         cv2.putText(
             annotated,
-            f"{self.alignment_method} | {status} | {self.smoothed_fps:.1f} FPS",
+            f"{self.alignment_method} | {status} | "
+            f"{self.smoothed_fps:.1f} FPS | {elapsed * 1000.0:.0f} ms",
             (10, 28),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.72,
@@ -521,7 +556,7 @@ class V2Yolo11CarDepth(Node):
                 f"frame={self.frame_count}, objects={0 if boxes is None else len(boxes)}, "
                 f"nearest={status.split(': ', 1)[1]}, depth_age={depth_age:.3f}s, "
                 f"header_delta={header_delta:.3f}s, "
-                f"fps={self.smoothed_fps:.1f}"
+                f"fps={self.smoothed_fps:.1f}, inference={elapsed * 1000.0:.0f}ms"
             )
 
     def _publish_status_image(

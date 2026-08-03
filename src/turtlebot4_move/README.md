@@ -61,3 +61,54 @@ ros2 param set /rc_car_follower enable_linear_motion true
 ```bash
 ros2 param set /rc_car_follower enable_motion false
 ```
+
+## Nav2 추종
+
+느리게 움직이는 RC카는 직접 속도 제어 대신 Nav2 목표를 갱신하며 추종할 수
+있습니다. Nav2 localization을 먼저 실행하고 기존 `rc_car_follower` 및 별도
+YOLO 검출 노드는 종료합니다.
+
+```bash
+ros2 launch turtlebot4_map_navigation map_navigation.launch.py
+ros2 launch turtlebot4_move rc_car_nav_follower.launch.py
+```
+
+기본 영상 입력은 기존 preview RGB와 Wi-Fi Depth 대역폭을 줄이는 16비트
+무손실 PNG `compressedDepth`를 사용합니다.
+
+```text
+/robot1/oakd/rgb/preview/image_raw
+/robot1/oakd/stereo/image_raw/compressedDepth
+```
+
+압축 transport가 없는 환경에서는 raw 토픽으로 되돌릴 수 있습니다.
+
+```bash
+ros2 launch turtlebot4_move rc_car_nav_follower.launch.py \
+  rgb_topic:=/robot1/oakd/rgb/preview/image_raw \
+  depth_topic:=/robot1/oakd/stereo/image_raw
+```
+
+검출 영상과 TF, Nav2 action server가 정상인지 확인한 뒤 활성화합니다.
+
+```bash
+ros2 param set /robot1/rc_car_nav_follower enable_motion true
+```
+
+노드는 RC카에서 기본 0.8m 떨어진 목표를 1초 간격으로 갱신합니다. RC카를
+1초 동안 찾지 못하면 진행 중인 Nav2 목표를 취소합니다. 이전에 정상 검출된
+RC카가 사라진 경우 마지막 화면 방향으로 Nav2 `Spin`을 45도씩 실행하고,
+각 단계마다 0.7초 정지해 영상을 확인합니다. 유효 Depth를 가진 RC카가 연속
+3프레임 검출되면 Spin 취소 완료 후 추종을 재개합니다. 최대 8단계 360도
+탐색 후에도 찾지 못하면 정지합니다. 시작 후 RC카를 한 번도 검출하지 못한
+상태에서는 자동 회전하지 않습니다.
+
+검출 영상 출력 QoS는 오래된 영상이 DDS 큐에 쌓이지 않도록 최신 1프레임
+best-effort를 사용합니다.
+
+```bash
+ros2 param set /robot1/rc_car_nav_follower enable_motion false
+```
+
+Nav2 추종 노드와 직접 `/robot1/cmd_vel`을 발행하는 기존 추종 노드를 동시에
+실행하지 마세요.

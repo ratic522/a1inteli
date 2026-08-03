@@ -28,6 +28,8 @@ setup(
     entry_points={
         'console_scripts': [
             'rc_car_follower = turtlebot4_move.rc_car_follower:main',
+            'rc_car_nav_follower = '
+            'turtlebot4_move.rc_car_nav_follower:main',
         ],
     },
 )
