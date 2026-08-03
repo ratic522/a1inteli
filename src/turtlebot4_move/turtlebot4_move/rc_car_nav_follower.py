@@ -19,7 +19,10 @@ from rc_car_perception.standoff import calculate_standoff_goal
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
+from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .nav_following import goal_changed, observation_to_map, search_step_yaw
@@ -43,6 +46,7 @@ class RcCarNavFollower(V2Yolo11CarDepth):
             default_model_path=model_path,
         )
         self.declare_parameter("enable_motion", False)
+        self.declare_parameter("activation_topic", "")
         self.declare_parameter("map_frame", "map")
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("navigate_action", "navigate_to_pose")
@@ -54,6 +58,7 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         self.declare_parameter("camera_yaw_offset_deg", 0.0)
         self.declare_parameter("minimum_replan_distance_m", 0.20)
         self.declare_parameter("minimum_replan_interval_sec", 1.0)
+        self.declare_parameter("initial_search_delay_sec", 5.0)
         self.declare_parameter("search_step_degrees", 45.0)
         self.declare_parameter("search_dwell_sec", 0.7)
         self.declare_parameter("search_max_steps", 8)
@@ -76,6 +81,9 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         )
         self.minimum_replan_interval = self._positive(
             "minimum_replan_interval_sec"
+        )
+        self.initial_search_delay = self._nonnegative(
+            "initial_search_delay_sec"
         )
         self.search_step_angle = math.radians(
             self._positive("search_step_degrees")
@@ -118,8 +126,11 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         self._search_active = False
         self._search_exhausted = False
         self._search_steps_completed = 0
+        self._search_step_limit = self.search_max_steps
+        self._search_direction_reversed = False
         self._search_dwell_until = 0.0
         self._search_step_yaw = self.search_step_angle
+        self._motion_enabled_at: float | None = None
         self._last_state = ""
 
         self.tf_buffer = Buffer()
@@ -135,12 +146,53 @@ class RcCarNavFollower(V2Yolo11CarDepth):
             str(self.get_parameter("spin_action").value),
         )
         self.control_timer = self.create_timer(0.2, self.control_callback)
+        activation_topic = str(
+            self.get_parameter("activation_topic").value
+        ).strip()
+        self.activation_subscription = None
+        if activation_topic:
+            handoff_qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.activation_subscription = self.create_subscription(
+                Bool,
+                activation_topic,
+                self._activation_callback,
+                handoff_qos,
+            )
+            self.get_logger().info(
+                f"Follower handoff input: {activation_topic}"
+            )
         if bool(self.get_parameter("enable_motion").value):
             self.get_logger().warning("Nav2 follower starts ARMED.")
         else:
             self.get_logger().info(
                 "Nav2 follower starts DISARMED. Set enable_motion=true after "
                 "localization and Nav2 are ready."
+            )
+
+    def _activation_callback(self, message: Bool) -> None:
+        if not message.data:
+            self.get_logger().warning(
+                "Homography goal did not succeed; follower remains disabled."
+            )
+            return
+        if bool(self.get_parameter("enable_motion").value):
+            return
+        result = self.set_parameters(
+            [Parameter("enable_motion", Parameter.Type.BOOL, True)]
+        )
+        if result and result[0].successful:
+            self._motion_enabled_at = None
+            self.get_logger().warning(
+                "Homography goal succeeded; Nav2 follower is now ARMED."
+            )
+        else:
+            reason = result[0].reason if result else "unknown error"
+            self.get_logger().error(
+                f"Failed to activate follower after handoff: {reason}"
             )
 
     def _positive(self, name: str) -> float:
@@ -228,12 +280,15 @@ class RcCarNavFollower(V2Yolo11CarDepth):
 
     def control_callback(self) -> None:
         if not bool(self.get_parameter("enable_motion").value):
+            self._motion_enabled_at = None
             self._request_navigation_cancel()
             self._request_spin_cancel()
             self._report("DISARMED")
             return
 
         now = time.monotonic()
+        if self._motion_enabled_at is None:
+            self._motion_enabled_at = now
         with self._observation_lock:
             observation = self._observation
             confirmed = self._target_confirmed
@@ -260,6 +315,9 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         self._request_navigation_cancel()
         if not ever_confirmed:
             self._report("WAITING_FOR_FIRST_TARGET")
+            return
+        if now - self._motion_enabled_at < self.initial_search_delay:
+            self._report("INITIAL_TARGET_WAIT")
             return
         self._run_search(now)
 
@@ -402,16 +460,16 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         if self._search_is_in_motion():
             self._report(
                 f"SEARCH_SPIN_{self._search_steps_completed + 1}_OF_"
-                f"{self.search_max_steps}"
+                f"{self._search_step_limit}"
             )
             return
         if now < self._search_dwell_until:
             self._report(
                 f"SEARCH_DWELL_{self._search_steps_completed}_OF_"
-                f"{self.search_max_steps}"
+                f"{self._search_step_limit}"
             )
             return
-        if self._search_steps_completed >= self.search_max_steps:
+        if self._search_steps_completed >= self._search_step_limit:
             self._search_exhausted = True
             self._search_active = False
             self._report("SEARCH_FAILED_STOP")
@@ -437,7 +495,7 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         future.add_done_callback(self._spin_response)
         self._report(
             f"SEARCH_SPIN_{self._search_steps_completed + 1}_OF_"
-            f"{self.search_max_steps}"
+            f"{self._search_step_limit}"
         )
 
     def _spin_response(self, future: Any) -> None:
@@ -476,6 +534,26 @@ class RcCarNavFollower(V2Yolo11CarDepth):
             self._search_exhausted = True
             return
         if status != GoalStatus.STATUS_SUCCEEDED:
+            if (
+                status == GoalStatus.STATUS_ABORTED
+                and not self._search_direction_reversed
+            ):
+                self._search_direction_reversed = True
+                self._search_step_yaw = -self._search_step_yaw
+                # From the current heading, allow a complete sweep in the
+                # opposite direction. Previously visited headings may be
+                # crossed again before reaching the unseen side.
+                self._search_step_limit = (
+                    self._search_steps_completed + self.search_max_steps
+                )
+                self._search_dwell_until = (
+                    time.monotonic() + self.search_dwell
+                )
+                self.get_logger().warning(
+                    "Search Spin was aborted; retrying the sweep in the "
+                    "opposite direction."
+                )
+                return
             self.get_logger().warning(
                 f"Search Spin ended with status={status}; stopping search."
             )
@@ -527,6 +605,8 @@ class RcCarNavFollower(V2Yolo11CarDepth):
             return
         self._search_active = False
         self._search_steps_completed = 0
+        self._search_step_limit = self.search_max_steps
+        self._search_direction_reversed = False
         self._search_dwell_until = 0.0
         self._search_step_yaw = self.search_step_angle
 

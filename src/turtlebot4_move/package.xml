@@ -15,6 +15,7 @@
   <depend>rc_car_perception</depend>
   <depend>rclpy</depend>
   <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
   <depend>tf2_ros</depend>
 
   <exec_depend>launch</exec_depend>

@@ -19,6 +19,11 @@ def generate_launch_description() -> LaunchDescription:
                 description="Enable Nav2 RC-car following",
             ),
             DeclareLaunchArgument(
+                "activation_topic",
+                default_value="",
+                description="Bool topic that arms the follower on true",
+            ),
+            DeclareLaunchArgument(
                 "rgb_topic",
                 default_value="/robot1/oakd/rgb/preview/image_raw",
                 description="Preview RGB Image or CompressedImage topic",
@@ -29,6 +34,11 @@ def generate_launch_description() -> LaunchDescription:
                     "/robot1/oakd/stereo/image_raw/compressedDepth"
                 ),
                 description="Raw 16UC1 or compressedDepth topic",
+            ),
+            DeclareLaunchArgument(
+                "initial_search_delay_sec",
+                default_value="5.0",
+                description="No Spin search during this initial armed period",
             ),
             Node(
                 package="turtlebot4_move",
@@ -43,6 +53,9 @@ def generate_launch_description() -> LaunchDescription:
                             LaunchConfiguration("enable_motion"),
                             value_type=bool,
                         ),
+                        "activation_topic": LaunchConfiguration(
+                            "activation_topic"
+                        ),
                         "confidence": 0.70,
                         "image_size": 448,
                         "rgb_topic": LaunchConfiguration("rgb_topic"),
@@ -54,6 +67,10 @@ def generate_launch_description() -> LaunchDescription:
                         "camera_horizontal_fov_deg": 69.0,
                         "minimum_replan_distance_m": 0.20,
                         "minimum_replan_interval_sec": 1.0,
+                        "initial_search_delay_sec": ParameterValue(
+                            LaunchConfiguration("initial_search_delay_sec"),
+                            value_type=float,
+                        ),
                         "search_step_degrees": 45.0,
                         "search_dwell_sec": 0.7,
                         "search_max_steps": 8,

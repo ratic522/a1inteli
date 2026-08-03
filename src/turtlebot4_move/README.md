@@ -97,11 +97,16 @@ ros2 param set /robot1/rc_car_nav_follower enable_motion true
 
 노드는 RC카에서 기본 0.8m 떨어진 목표를 1초 간격으로 갱신합니다. RC카를
 1초 동안 찾지 못하면 진행 중인 Nav2 목표를 취소합니다. 이전에 정상 검출된
-RC카가 사라진 경우 마지막 화면 방향으로 Nav2 `Spin`을 45도씩 실행하고,
+RC카가 사라진 경우 마지막 화면 방향으로 Nav2 `Spin`을 45도씩 실행합니다.
+단, 이동 활성화 후 첫 5초 동안은 카메라와 추론이 안정화되도록 회전하지 않고
+정면 검출을 기다립니다. 이 시간은 `initial_search_delay_sec` launch 인자로
+바꿀 수 있습니다. 그 이후에는
 각 단계마다 0.7초 정지해 영상을 확인합니다. 유효 Depth를 가진 RC카가 연속
 3프레임 검출되면 Spin 취소 완료 후 추종을 재개합니다. 최대 8단계 360도
 탐색 후에도 찾지 못하면 정지합니다. 시작 후 RC카를 한 번도 검출하지 못한
-상태에서는 자동 회전하지 않습니다.
+상태에서는 자동 회전하지 않습니다. 회전 중 Nav2가 전방 충돌을 감지하면
+충돌 검사를 무시하지 않고 반대 방향으로 전환해 전체 시야 탐색을 한 번 더
+이어갑니다. 반대 방향도 막히면 안전 정지합니다.
 
 검출 영상 출력 QoS는 오래된 영상이 DDS 큐에 쌓이지 않도록 최신 1프레임
 best-effort를 사용합니다.
@@ -112,3 +117,18 @@ ros2 param set /robot1/rc_car_nav_follower enable_motion false
 
 Nav2 추종 노드와 직접 `/robot1/cmd_vel`을 발행하는 기존 추종 노드를 동시에
 실행하지 마세요.
+
+## 고정 웹캠 접근 후 OAK-D 추종 전환
+
+고정 웹캠 호모그래피로 RC카 앞 0.8m 목표를 한 번 전송하고, Nav2가 그 목표에
+성공적으로 도착한 뒤 OAK-D Nav2 follower를 자동 활성화할 수 있습니다.
+Nav2 localization을 먼저 실행한 다음 통합 launch를 실행합니다.
+
+```bash
+ros2 launch turtlebot4_move homography_nav_follow.launch.py
+```
+
+통합 launch의 follower는 처음에 비활성 상태입니다. 안정적인 호모그래피 좌표가
+검출되면 초기 목표를 한 번만 전송하며, 결과가 `SUCCEEDED`일 때만
+`/robot1/rc_car_nav_goal/succeeded`를 통해 follower로 제어권을 넘깁니다.
+웹캠 목표가 실패하거나 취소되면 follower는 움직이지 않습니다.

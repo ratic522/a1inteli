@@ -19,6 +19,11 @@ def generate_launch_description() -> LaunchDescription:
             ),
             DeclareLaunchArgument("camera_index", default_value="2"),
             DeclareLaunchArgument(
+                "automatic_initial_goal",
+                default_value="false",
+                choices=["true", "false"],
+            ),
+            DeclareLaunchArgument(
                 "show_detection",
                 default_value="true",
                 choices=["true", "false"],
@@ -72,6 +77,10 @@ def generate_launch_description() -> LaunchDescription:
                 parameters=[
                     {
                         "stop_distance_m": 0.8,
+                        "automatic_initial_goal": ParameterValue(
+                            LaunchConfiguration("automatic_initial_goal"),
+                            value_type=bool,
+                        ),
                         "automatic_replanning": False,
                     }
                 ],

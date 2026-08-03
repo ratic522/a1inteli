@@ -8,12 +8,15 @@ from collections import deque
 
 import numpy as np
 import rclpy
+from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point, PointStamped
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
+from std_msgs.msg import Bool
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
@@ -39,6 +42,7 @@ class RcCarNavGoal(Node):
         self.declare_parameter("stable_sample_count", 5)
         self.declare_parameter("maximum_sample_spread_m", 0.15)
         self.declare_parameter("detection_timeout_sec", 1.0)
+        self.declare_parameter("automatic_initial_goal", False)
         self.declare_parameter("automatic_replanning", False)
         self.declare_parameter("minimum_replan_distance_m", 0.25)
         self.declare_parameter("minimum_replan_interval_sec", 1.5)
@@ -72,6 +76,7 @@ class RcCarNavGoal(Node):
         self.last_goal_sent: tuple[float, float] | None = None
         self.last_goal_sent_time = 0.0
         self.goal_in_progress = False
+        self.initial_goal_sent = False
         self.markers_visible = False
 
         car_topic = str(self.get_parameter("car_point_topic").value)
@@ -82,6 +87,14 @@ class RcCarNavGoal(Node):
         )
         self.marker_publisher = self.create_publisher(
             MarkerArray, marker_topic, 10
+        )
+        handoff_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.goal_succeeded_publisher = self.create_publisher(
+            Bool, "rc_car_nav_goal/succeeded", handoff_qos
         )
         self.send_goal_service = self.create_service(
             Trigger, "send_rc_car_goal", self.send_goal_callback
@@ -166,8 +179,24 @@ class RcCarNavGoal(Node):
         self.latest_goal = (goal_x, goal_y, goal_yaw)
         self._publish_markers(robot, car, self.latest_goal)
 
-        if bool(self.get_parameter("automatic_replanning").value):
+        if bool(self.get_parameter("automatic_initial_goal").value):
+            self._maybe_send_initial_goal()
+        elif bool(self.get_parameter("automatic_replanning").value):
             self._maybe_send_automatic_goal()
+
+    def _maybe_send_initial_goal(self) -> None:
+        if (
+            self.initial_goal_sent
+            or self.goal_in_progress
+            or self.latest_goal is None
+            or not self.action_client.server_is_ready()
+        ):
+            return
+        self.initial_goal_sent = True
+        self.get_logger().info(
+            "Stable homography target found; sending the initial goal."
+        )
+        self._dispatch_goal()
 
     def _maybe_send_automatic_goal(self) -> None:
         if self.goal_in_progress or self.latest_goal is None:
@@ -251,6 +280,13 @@ class RcCarNavGoal(Node):
             self.get_logger().error(f"Goal result failed: {error}")
             return
         self.get_logger().info(f"Standoff goal finished with status={status}")
+        succeeded = Bool()
+        succeeded.data = status == GoalStatus.STATUS_SUCCEEDED
+        self.goal_succeeded_publisher.publish(succeeded)
+        if succeeded.data:
+            self.get_logger().info(
+                "Homography goal succeeded; requesting follower handoff."
+            )
 
     def _publish_markers(
         self,
