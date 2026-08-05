@@ -40,6 +40,11 @@ def generate_launch_description() -> LaunchDescription:
                 default_value="5.0",
                 description="No Spin search during this initial armed period",
             ),
+            DeclareLaunchArgument(
+                "sync_slop_sec",
+                default_value="0.2",
+                description="Maximum RGB/depth header timestamp difference",
+            ),
             Node(
                 package="turtlebot4_move",
                 executable="rc_car_nav_follower",
@@ -56,10 +61,19 @@ def generate_launch_description() -> LaunchDescription:
                         "activation_topic": LaunchConfiguration(
                             "activation_topic"
                         ),
-                        "confidence": 0.70,
+                        "confidence": 0.85,
                         "image_size": 448,
+                        "maximum_detections": 1,
                         "rgb_topic": LaunchConfiguration("rgb_topic"),
                         "depth_topic": LaunchConfiguration("depth_topic"),
+                        "synchronize_rgb_depth": True,
+                        "sync_queue_size": 3,
+                        "sync_slop_sec": ParameterValue(
+                            LaunchConfiguration("sync_slop_sec"),
+                            value_type=float,
+                        ),
+                        "sync_fallback_timeout_sec": 0.5,
+                        "sync_fallback_arrival_slop_sec": 0.25,
                         "depth_roi_ratio": 0.30,
                         "target_distance_m": 0.80,
                         "distance_deadband_m": 0.10,
@@ -72,7 +86,7 @@ def generate_launch_description() -> LaunchDescription:
                             value_type=float,
                         ),
                         "search_step_degrees": 45.0,
-                        "search_dwell_sec": 0.7,
+                        "search_dwell_sec": 1.5,
                         "search_max_steps": 8,
                         "search_confirmation_frames": 3,
                         "search_step_time_allowance_sec": 10.0,

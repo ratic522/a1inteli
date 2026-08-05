@@ -25,7 +25,11 @@ from rclpy.time import Time
 from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from .nav_following import goal_changed, observation_to_map, search_step_yaw
+from .nav_following import (
+    goal_changed,
+    observation_to_map,
+    search_step_yaw,
+)
 
 
 @dataclass(frozen=True)
@@ -60,7 +64,7 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         self.declare_parameter("minimum_replan_interval_sec", 1.0)
         self.declare_parameter("initial_search_delay_sec", 5.0)
         self.declare_parameter("search_step_degrees", 45.0)
-        self.declare_parameter("search_dwell_sec", 0.7)
+        self.declare_parameter("search_dwell_sec", 1.5)
         self.declare_parameter("search_max_steps", 8)
         self.declare_parameter("search_confirmation_frames", 3)
         self.declare_parameter("search_step_time_allowance_sec", 10.0)
@@ -229,12 +233,13 @@ class RcCarNavFollower(V2Yolo11CarDepth):
             distance_m,
         )
         normalized = class_name.lower().replace("_", "").replace(" ", "")
-        if normalized not in {"rccar", "car"} or distance_m is None:
+        if distance_m is None:
             return
         width = float(image.shape[1])
         center_x = (float(box[0]) + float(box[2])) * 0.5
         error = (center_x - width * 0.5) / (width * 0.5)
-        self._frame_targets.append((float(distance_m), error))
+        if normalized in {"rccar", "car"}:
+            self._frame_targets.append((float(distance_m), error))
 
     def _publish_nearest_distance(self, distance_m: float | None) -> None:
         super()._publish_nearest_distance(distance_m)
@@ -447,7 +452,7 @@ class RcCarNavFollower(V2Yolo11CarDepth):
             self._report("SEARCH_WAIT_NAV_CANCEL")
             return
         if self._search_exhausted:
-            self._report("SEARCH_FAILED_STOP")
+            self._restart_search_cycle(now, "previous search failure")
             return
         if not self._search_active:
             with self._observation_lock:
@@ -470,9 +475,7 @@ class RcCarNavFollower(V2Yolo11CarDepth):
             )
             return
         if self._search_steps_completed >= self._search_step_limit:
-            self._search_exhausted = True
-            self._search_active = False
-            self._report("SEARCH_FAILED_STOP")
+            self._restart_search_cycle(now, "full sweep completed")
             return
         self._send_search_step()
 
@@ -503,12 +506,14 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         try:
             handle = future.result()
         except Exception as error:
-            self.get_logger().error(f"Spin request failed: {error}")
-            self._search_exhausted = True
+            self._restart_search_cycle(
+                time.monotonic(), f"Spin request failed: {error}"
+            )
             return
         if not handle.accepted:
-            self.get_logger().warning("Nav2 rejected a search step.")
-            self._search_exhausted = True
+            self._restart_search_cycle(
+                time.monotonic(), "Nav2 rejected a search step"
+            )
             return
         self._spin_handle = handle
         result = handle.get_result_async()
@@ -530,8 +535,9 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         try:
             status = int(future.result().status)
         except Exception as error:
-            self.get_logger().error(f"Spin result failed: {error}")
-            self._search_exhausted = True
+            self._restart_search_cycle(
+                time.monotonic(), f"Spin result failed: {error}"
+            )
             return
         if status != GoalStatus.STATUS_SUCCEEDED:
             if (
@@ -554,11 +560,10 @@ class RcCarNavFollower(V2Yolo11CarDepth):
                     "opposite direction."
                 )
                 return
-            self.get_logger().warning(
-                f"Search Spin ended with status={status}; stopping search."
+            self._restart_search_cycle(
+                time.monotonic(),
+                f"Search Spin ended with status={status}",
             )
-            self._search_exhausted = True
-            self._search_active = False
             return
         self._search_steps_completed += 1
         self._search_dwell_until = time.monotonic() + self.search_dwell
@@ -609,6 +614,20 @@ class RcCarNavFollower(V2Yolo11CarDepth):
         self._search_direction_reversed = False
         self._search_dwell_until = 0.0
         self._search_step_yaw = self.search_step_angle
+
+    def _restart_search_cycle(self, now: float, reason: str) -> None:
+        """Schedule another full sweep instead of permanently giving up."""
+        self._search_exhausted = False
+        self._search_active = False
+        self._search_steps_completed = 0
+        self._search_step_limit = self.search_max_steps
+        self._search_direction_reversed = False
+        self._search_dwell_until = now + self.search_dwell
+        self._search_step_yaw = self.search_step_angle
+        self.get_logger().warning(
+            f"{reason}; restarting search after {self.search_dwell:.1f}s."
+        )
+        self._report("SEARCH_RETRY_DWELL")
 
     def _report(self, state: str) -> None:
         if state != self._last_state:

@@ -3,8 +3,10 @@
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -37,6 +39,14 @@ def generate_launch_description() -> LaunchDescription:
             ),
         }.items(),
     )
+    onboard_detection_view = Node(
+        package="rqt_image_view",
+        executable="rqt_image_view",
+        name="onboard_rc_car_detection_view",
+        output="screen",
+        condition=IfCondition(LaunchConfiguration("show_detection")),
+        arguments=["/robot1/yolo/compare/coordinate_scale/image_raw"],
+    )
 
     return LaunchDescription(
         [
@@ -54,5 +64,6 @@ def generate_launch_description() -> LaunchDescription:
             ),
             webcam_system,
             onboard_follower,
+            onboard_detection_view,
         ]
     )

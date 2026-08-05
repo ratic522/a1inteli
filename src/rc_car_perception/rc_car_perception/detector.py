@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import message_filters
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
@@ -92,16 +93,40 @@ class V2Yolo11CarDepth(Node):
         self.smoothed_fps = 0.0
         self.last_frame_started_at = 0.0
         self.last_warning_time = 0.0
+        self._sync_pair_lock = threading.Lock()
+        self._sync_pair_event = threading.Event()
+        self._sync_stop_event = threading.Event()
+        self._pending_synced_pair: tuple[
+            CompressedImage | Image,
+            CompressedImage | Image,
+            float,
+        ] | None = None
+        self._sync_worker_thread: threading.Thread | None = None
+        self._latest_sync_rgb: (
+            tuple[CompressedImage | Image, float] | None
+        ) = None
+        self._latest_sync_depth: (
+            tuple[CompressedImage | Image, float] | None
+        ) = None
+        self._last_exact_sync_at = time.monotonic()
+        self._last_queued_rgb_message: CompressedImage | Image | None = None
+        self._last_sync_fallback_log_time = 0.0
 
         model_path = default_model_path or DEFAULT_MODEL_PATH
         self.declare_parameter("model_path", str(model_path))
         self.declare_parameter("confidence", 0.70)
         self.declare_parameter("image_size", 448)
+        self.declare_parameter("maximum_detections", 300)
         self.declare_parameter("device", "")
         self.declare_parameter("depth_roi_ratio", 0.30)
         self.declare_parameter("minimum_depth_m", 0.05)
         self.declare_parameter("maximum_depth_m", 10.0)
         self.declare_parameter("maximum_depth_age_sec", 0.50)
+        self.declare_parameter("synchronize_rgb_depth", False)
+        self.declare_parameter("sync_queue_size", 3)
+        self.declare_parameter("sync_slop_sec", 0.20)
+        self.declare_parameter("sync_fallback_timeout_sec", 0.50)
+        self.declare_parameter("sync_fallback_arrival_slop_sec", 0.25)
         self.declare_parameter("rgb_topic", config["rgb_topic"])
         self.declare_parameter("depth_topic", DEFAULT_DEPTH_TOPIC)
         self.declare_parameter("image_output_topic", config["image_output"])
@@ -118,6 +143,9 @@ class V2Yolo11CarDepth(Node):
         self.image_size = (
             self.get_parameter("image_size").get_parameter_value().integer_value
         )
+        self.maximum_detections = int(
+            self.get_parameter("maximum_detections").value
+        )
         self.device = self.get_parameter("device").get_parameter_value().string_value
         self.depth_roi_ratio = (
             self.get_parameter("depth_roi_ratio").get_parameter_value().double_value
@@ -132,6 +160,19 @@ class V2Yolo11CarDepth(Node):
             self.get_parameter("maximum_depth_age_sec")
             .get_parameter_value()
             .double_value
+        )
+        self.synchronize_rgb_depth = bool(
+            self.get_parameter("synchronize_rgb_depth").value
+        )
+        self.sync_queue_size = int(
+            self.get_parameter("sync_queue_size").value
+        )
+        self.sync_slop_sec = float(self.get_parameter("sync_slop_sec").value)
+        self.sync_fallback_timeout_sec = float(
+            self.get_parameter("sync_fallback_timeout_sec").value
+        )
+        self.sync_fallback_arrival_slop_sec = float(
+            self.get_parameter("sync_fallback_arrival_slop_sec").value
         )
         self.rgb_topic = (
             self.get_parameter("rgb_topic").get_parameter_value().string_value
@@ -154,6 +195,18 @@ class V2Yolo11CarDepth(Node):
             raise FileNotFoundError(f"YOLO weights not found: {self.model_path}")
         if not 0.0 < self.depth_roi_ratio <= 1.0:
             raise ValueError("depth_roi_ratio must be in the range (0, 1].")
+        if self.sync_queue_size <= 0:
+            raise ValueError("sync_queue_size must be positive.")
+        if self.maximum_detections <= 0:
+            raise ValueError("maximum_detections must be positive.")
+        if self.sync_slop_sec < 0.0:
+            raise ValueError("sync_slop_sec must be nonnegative.")
+        if self.sync_fallback_timeout_sec <= 0.0:
+            raise ValueError("sync_fallback_timeout_sec must be positive.")
+        if self.sync_fallback_arrival_slop_sec <= 0.0:
+            raise ValueError(
+                "sync_fallback_arrival_slop_sec must be positive."
+            )
 
         self.get_logger().info(f"Loading YOLO11 v2: {self.model_path}")
         self.model = YOLO(str(self.model_path))
@@ -174,33 +227,77 @@ class V2Yolo11CarDepth(Node):
             reliability=ReliabilityPolicy.BEST_EFFORT,
             durability=DurabilityPolicy.VOLATILE,
         )
-        # YOLO inference is much slower than copying one depth frame. Separate
-        # callback groups let a MultiThreadedExecutor keep depth current while
-        # RGB inference is running.
-        self.depth_callback_group = MutuallyExclusiveCallbackGroup()
-        self.rgb_callback_group = MutuallyExclusiveCallbackGroup()
-        self.depth_subscription = self.create_subscription(
-            (
-                CompressedImage
-                if self.depth_topic.endswith("/compressedDepth")
-                else Image
-            ),
-            self.depth_topic,
-            self.depth_callback,
-            sensor_qos,
-            callback_group=self.depth_callback_group,
+        depth_message_type = (
+            CompressedImage
+            if self.depth_topic.endswith("/compressedDepth")
+            else Image
         )
-        self.rgb_subscription = self.create_subscription(
-            (
-                CompressedImage
-                if self.rgb_topic.endswith("/compressed")
-                else config["rgb_message_type"]
-            ),
-            self.rgb_topic,
-            self.rgb_callback,
-            sensor_qos,
-            callback_group=self.rgb_callback_group,
+        rgb_message_type = (
+            CompressedImage
+            if self.rgb_topic.endswith("/compressed")
+            else config["rgb_message_type"]
         )
+        self.depth_subscription = None
+        self.rgb_subscription = None
+        self.depth_filter = None
+        self.rgb_filter = None
+        self.rgb_depth_synchronizer = None
+        if self.synchronize_rgb_depth:
+            # The synchronized callback only replaces one pending pair. YOLO runs
+            # in a worker so slow inference cannot fill a ROS callback queue with
+            # seconds-old images.
+            self.rgb_filter = message_filters.Subscriber(
+                self,
+                rgb_message_type,
+                self.rgb_topic,
+                qos_profile=sensor_qos,
+            )
+            self.depth_filter = message_filters.Subscriber(
+                self,
+                depth_message_type,
+                self.depth_topic,
+                qos_profile=sensor_qos,
+            )
+            self.rgb_depth_synchronizer = (
+                message_filters.ApproximateTimeSynchronizer(
+                    [self.rgb_filter, self.depth_filter],
+                    queue_size=self.sync_queue_size,
+                    slop=self.sync_slop_sec,
+                )
+            )
+            self.rgb_depth_synchronizer.registerCallback(
+                self._synced_rgb_depth_callback
+            )
+            self.rgb_filter.registerCallback(self._sync_rgb_input_callback)
+            self.depth_filter.registerCallback(
+                self._sync_depth_input_callback
+            )
+            self._sync_worker_thread = threading.Thread(
+                target=self._sync_worker,
+                name=f"{self.get_name()}_latest_pair",
+                daemon=True,
+            )
+            self._sync_worker_thread.start()
+        else:
+            # YOLO inference is much slower than copying one depth frame. Separate
+            # callback groups let a MultiThreadedExecutor keep depth current while
+            # RGB inference is running.
+            self.depth_callback_group = MutuallyExclusiveCallbackGroup()
+            self.rgb_callback_group = MutuallyExclusiveCallbackGroup()
+            self.depth_subscription = self.create_subscription(
+                depth_message_type,
+                self.depth_topic,
+                self.depth_callback,
+                sensor_qos,
+                callback_group=self.depth_callback_group,
+            )
+            self.rgb_subscription = self.create_subscription(
+                rgb_message_type,
+                self.rgb_topic,
+                self.rgb_callback,
+                sensor_qos,
+                callback_group=self.rgb_callback_group,
+            )
         self.image_publisher = self.create_publisher(
             Image,
             self.image_output_topic,
@@ -220,6 +317,16 @@ class V2Yolo11CarDepth(Node):
         self.get_logger().info(f"Alignment method: {self.alignment_method}")
         self.get_logger().info(f"RGB input: {self.rgb_topic}")
         self.get_logger().info(f"Depth input: {self.depth_topic}")
+        if self.synchronize_rgb_depth:
+            self.get_logger().info(
+                "RGB-depth synchronization: enabled "
+                f"(queue={self.sync_queue_size}, "
+                f"slop={self.sync_slop_sec:.3f}s, "
+                "latest matched pair only, "
+                f"arrival fallback={self.sync_fallback_timeout_sec:.2f}s)"
+            )
+        else:
+            self.get_logger().info("RGB-depth synchronization: disabled")
         self.get_logger().info(f"rqt_image_view: {self.image_output_topic}")
         self.get_logger().info(
             f"rqt_plot: {self.distance_output_topic}/data"
@@ -247,6 +354,14 @@ class V2Yolo11CarDepth(Node):
 
     def depth_callback(self, message: CompressedImage | Image) -> None:
         """Convert raw 16UC1 or compressedDepth uint16 millimeters to meters."""
+        depth_mm = self._decode_depth(message)
+        if depth_mm is not None:
+            self._store_depth(depth_mm, message)
+
+    def _decode_depth(
+        self, message: CompressedImage | Image
+    ) -> np.ndarray | None:
+        """Decode raw or compressedDepth data without blocking a ROS callback."""
         if isinstance(message, Image):
             try:
                 depth_mm = self.bridge.imgmsg_to_cv2(
@@ -254,15 +369,14 @@ class V2Yolo11CarDepth(Node):
                 )
             except Exception as error:
                 self._warn_throttled(f"Raw depth conversion failed: {error}")
-                return
+                return None
             if depth_mm.dtype != np.uint16 or depth_mm.ndim != 2:
                 self._warn_throttled(
                     f"Raw depth has unexpected shape/dtype: "
                     f"{depth_mm.shape}, {depth_mm.dtype}; expected 2-D uint16."
                 )
-                return
-            self._store_depth(depth_mm, message)
-            return
+                return None
+            return depth_mm
 
         # Optional compressedDepth path when depth_topic is overridden.
         if "16UC1" not in message.format or "compressedDepth" not in message.format:
@@ -270,7 +384,7 @@ class V2Yolo11CarDepth(Node):
                 f"Unsupported compressed depth format: {message.format!r}; "
                 "expected '16UC1; compressedDepth'."
             )
-            return
+            return None
 
         # compressed_depth_image_transport prepends a small configuration header.
         # Locate the PNG signature instead of relying on a version-specific header size.
@@ -278,33 +392,141 @@ class V2Yolo11CarDepth(Node):
         png_offset = compressed_data.find(PNG_SIGNATURE)
         if png_offset < 0:
             self._warn_throttled("PNG payload was not found in compressedDepth data.")
-            return
+            return None
 
         png_array = np.frombuffer(compressed_data[png_offset:], dtype=np.uint8)
         depth_mm = cv2.imdecode(png_array, cv2.IMREAD_UNCHANGED)
         if depth_mm is None:
             self._warn_throttled("OpenCV failed to decode the compressedDepth PNG.")
-            return
+            return None
         if depth_mm.dtype != np.uint16 or depth_mm.ndim != 2:
             self._warn_throttled(
                 f"Decoded depth has unexpected shape/dtype: "
                 f"{depth_mm.shape}, {depth_mm.dtype}; expected 2-D uint16."
             )
-            return
+            return None
 
-        self._store_depth(depth_mm, message)
+        return depth_mm
 
     def _store_depth(
-        self, depth_mm: np.ndarray, message: CompressedImage | Image
+        self,
+        depth_mm: np.ndarray,
+        message: CompressedImage | Image,
+        received_at: float | None = None,
     ) -> None:
         """Atomically replace the depth image and its timing metadata."""
         depth_m = depth_mm.astype(np.float32) / 1000.0
         stamp = stamp_to_seconds(message)
-        received_at = time.monotonic()
+        if received_at is None:
+            received_at = time.monotonic()
         with self._depth_lock:
             self.latest_depth_m = depth_m
             self.latest_depth_stamp = stamp
             self.latest_depth_received_at = received_at
+
+    def _synced_rgb_depth_callback(
+        self,
+        rgb_message: CompressedImage | Image,
+        depth_message: CompressedImage | Image,
+    ) -> None:
+        """Keep only the newest time-matched pair for the inference worker."""
+        received_at = time.monotonic()
+        with self._sync_pair_lock:
+            self._last_exact_sync_at = received_at
+            if rgb_message is self._last_queued_rgb_message:
+                return
+            self._last_queued_rgb_message = rgb_message
+            self._pending_synced_pair = (
+                rgb_message,
+                depth_message,
+                received_at,
+            )
+            self._sync_pair_event.set()
+
+    def _sync_rgb_input_callback(
+        self, message: CompressedImage | Image
+    ) -> None:
+        """Track RGB arrival so header-sync stalls can fall back safely."""
+        with self._sync_pair_lock:
+            self._latest_sync_rgb = (message, time.monotonic())
+        self._try_queue_arrival_fallback()
+
+    def _sync_depth_input_callback(
+        self, message: CompressedImage | Image
+    ) -> None:
+        """Track depth arrival so header-sync stalls can fall back safely."""
+        with self._sync_pair_lock:
+            self._latest_sync_depth = (message, time.monotonic())
+        self._try_queue_arrival_fallback()
+
+    def _try_queue_arrival_fallback(self) -> None:
+        """Pair locally co-arriving frames when sensor header clocks diverge."""
+        now = time.monotonic()
+        used_fallback = False
+        arrival_delta = 0.0
+        with self._sync_pair_lock:
+            if now - self._last_exact_sync_at < self.sync_fallback_timeout_sec:
+                return
+            if self._latest_sync_rgb is None or self._latest_sync_depth is None:
+                return
+            rgb_message, rgb_received_at = self._latest_sync_rgb
+            depth_message, depth_received_at = self._latest_sync_depth
+            arrival_delta = abs(rgb_received_at - depth_received_at)
+            if arrival_delta > self.sync_fallback_arrival_slop_sec:
+                return
+            if rgb_message is self._last_queued_rgb_message:
+                return
+            self._last_queued_rgb_message = rgb_message
+            self._pending_synced_pair = (
+                rgb_message,
+                depth_message,
+                max(rgb_received_at, depth_received_at),
+            )
+            self._sync_pair_event.set()
+            used_fallback = True
+
+        if (
+            used_fallback
+            and now - self._last_sync_fallback_log_time >= 5.0
+        ):
+            self.get_logger().warning(
+                "RGB/depth header synchronization stalled; using latest "
+                f"locally matched pair (arrival delta={arrival_delta:.3f}s)."
+            )
+            self._last_sync_fallback_log_time = now
+
+    def _sync_worker(self) -> None:
+        """Decode and infer outside executor callbacks, dropping queued history."""
+        while not self._sync_stop_event.is_set():
+            self._sync_pair_event.wait(timeout=0.1)
+            if self._sync_stop_event.is_set():
+                break
+
+            with self._sync_pair_lock:
+                pair = self._pending_synced_pair
+                self._pending_synced_pair = None
+                if pair is None:
+                    self._sync_pair_event.clear()
+                    continue
+
+            rgb_message, depth_message, received_at = pair
+            depth_mm = self._decode_depth(depth_message)
+            if depth_mm is not None:
+                self._store_depth(depth_mm, depth_message, received_at)
+                self.rgb_callback(rgb_message)
+
+            with self._sync_pair_lock:
+                if self._pending_synced_pair is None:
+                    self._sync_pair_event.clear()
+
+    def destroy_node(self) -> bool:
+        """Stop the synchronized inference worker before destroying ROS handles."""
+        self._sync_stop_event.set()
+        self._sync_pair_event.set()
+        worker = self._sync_worker_thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=2.0)
+        return super().destroy_node()
 
     def _predict(self, frame: np.ndarray) -> Any:
         options: dict[str, Any] = {
@@ -312,6 +534,7 @@ class V2Yolo11CarDepth(Node):
             "classes": self.target_class_ids,
             "conf": self.confidence,
             "imgsz": self.image_size,
+            "max_det": self.maximum_detections,
             "verbose": False,
         }
         if self.device:

@@ -17,7 +17,7 @@ def generate_launch_description() -> LaunchDescription:
                     {
                         "enable_motion": False,
                         "enable_linear_motion": False,
-                        "confidence": 0.70,
+                        "confidence": 0.85,
                         "image_size": 448,
                         "depth_roi_ratio": 0.30,
                         "target_distance_m": 0.80,

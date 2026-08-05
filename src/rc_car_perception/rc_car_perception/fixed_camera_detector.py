@@ -98,6 +98,10 @@ class FixedCameraHomographyDetector(Node):
             raise ValueError(
                 f"RCcar/car/dummy classes not found: {self.class_names}"
             )
+        if not self.rc_car_class_ids:
+            raise ValueError(
+                f"RCcar/car classes not found: {self.class_names}"
+            )
 
         sensor_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -116,7 +120,9 @@ class FixedCameraHomographyDetector(Node):
             MarkerArray, self._string_parameter("marker_topic"), 10
         )
         self.image_publisher = self.create_publisher(
-            Image, self._string_parameter("annotated_topic"), 10
+            Image,
+            self._string_parameter("annotated_topic"),
+            sensor_qos,
         )
 
         self.get_logger().info(f"Fixed camera input: {self.image_topic}")
@@ -154,9 +160,10 @@ class FixedCameraHomographyDetector(Node):
     def _predict(self, frame: np.ndarray) -> Any:
         options: dict[str, Any] = {
             "source": frame,
-            "classes": self.target_class_ids,
+            "classes": self.rc_car_class_ids,
             "conf": self.confidence,
             "imgsz": self.image_size,
+            "max_det": 1,
             "verbose": False,
         }
         if self.device:
