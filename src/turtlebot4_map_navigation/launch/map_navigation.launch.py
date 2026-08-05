@@ -16,7 +16,6 @@ from launch_ros.actions import Node
 
 def generate_launch_description() -> LaunchDescription:
     """Create the saved-map navigation launch description."""
-    turtlebot4_mapping = get_package_share_directory('turtlebot4_mapping')
     turtlebot4_navigation = get_package_share_directory(
         'turtlebot4_navigation'
     )
@@ -31,6 +30,7 @@ def generate_launch_description() -> LaunchDescription:
     initial_x = LaunchConfiguration('initial_x')
     initial_y = LaunchConfiguration('initial_y')
     initial_yaw_deg = LaunchConfiguration('initial_yaw_deg')
+    nav2_params = LaunchConfiguration('nav2_params')
 
     localization_launch = PathJoinSubstitution(
         [turtlebot4_navigation, 'launch', 'localization.launch.py']
@@ -58,6 +58,9 @@ def generate_launch_description() -> LaunchDescription:
         launch_arguments={
             'namespace': namespace,
             'use_sim_time': use_sim_time,
+            'params_file': nav2_params,
+            # DDS 응답 유실에도 재시도하는 아래 초기화기가 활성화를 맡는다.
+            'autostart': 'false',
         }.items(),
     )
     localization_initializer = Node(
@@ -81,12 +84,6 @@ def generate_launch_description() -> LaunchDescription:
             }
         ],
     )
-    start_navigation_when_localized = RegisterEventHandler(
-        OnProcessExit(
-            target_action=localization_initializer,
-            on_exit=[navigation],
-        )
-    )
     rviz_view = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(rviz_launch),
         condition=IfCondition(rviz),
@@ -95,6 +92,20 @@ def generate_launch_description() -> LaunchDescription:
             'use_namespace': 'true',
             'rviz_config': rviz_config,
         }.items(),
+    )
+    navigation_initializer = Node(
+        package='turtlebot4_map_navigation',
+        executable='navigation_initializer',
+        namespace=namespace,
+        name='navigation_initializer',
+        output='screen',
+    )
+    start_navigation_when_localized = RegisterEventHandler(
+        OnProcessExit(
+            target_action=localization_initializer,
+            # TF가 준비되기 전에 RViz가 scan을 쌓지 않도록 Nav2와 함께 연다.
+            on_exit=[navigation, navigation_initializer, rviz_view],
+        )
     )
 
     return LaunchDescription(
@@ -113,9 +124,16 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument(
                 'map',
                 default_value=PathJoinSubstitution(
-                    [turtlebot4_mapping, 'maps', 'my_map.yaml']
+                    [turtlebot4_navigation, 'maps', 'map1.yaml']
                 ),
                 description='Absolute path to the saved map YAML',
+            ),
+            DeclareLaunchArgument(
+                'nav2_params',
+                default_value=PathJoinSubstitution(
+                    [turtlebot4_navigation, 'config', 'nav2.yaml']
+                ),
+                description='Nav2 parameter file',
             ),
             DeclareLaunchArgument(
                 'rviz',
@@ -151,7 +169,6 @@ def generate_launch_description() -> LaunchDescription:
                 description='Automatic initial heading in degrees',
             ),
             localization,
-            rviz_view,
             start_navigation_when_localized,
             localization_initializer,
         ]

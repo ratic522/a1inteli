@@ -25,7 +25,7 @@ ros2 launch turtlebot4_map_navigation map_navigation.launch.py
 기본 지도는 다음 파일입니다.
 
 ```text
-turtlebot4_mapping/maps/my_map.yaml
+turtlebot4_navigation/maps/map1.yaml
 ```
 
 다른 지도를 사용하려면 워크스페이스를 기준으로 상대 경로를 전달합니다.
@@ -37,7 +37,7 @@ ros2 launch turtlebot4_map_navigation map_navigation.launch.py \
 
 ## RViz에서 주행
 
-기본적으로 지도 옆의 `my_map.pose.yaml`에 기록된 저장 시점 위치와 방향을
+기본적으로 지도 옆의 `map1.pose.yaml`에 기록된 저장 시점 위치와 방향을
 AMCL 초기 위치로 자동 입력합니다. 로봇을 지도를 저장했을 때와 같은 위치와
 방향에 놓고 실행합니다.
 

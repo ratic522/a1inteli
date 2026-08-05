@@ -29,6 +29,8 @@ setup(
         'console_scripts': [
             'localization_initializer = '
             'turtlebot4_map_navigation.localization_initializer:main',
+            'navigation_initializer = '
+            'turtlebot4_map_navigation.navigation_initializer:main',
         ],
     },
 )
